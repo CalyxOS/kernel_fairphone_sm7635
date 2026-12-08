@@ -482,6 +482,29 @@ static void ram_play(struct aw_haptic *aw_haptic, uint8_t mode)
 	aw_haptic->func->play_go(aw_haptic, true);
 }
 
+static void ram_parse_wave_len(struct aw_haptic *aw_haptic, struct aw_haptic_container *aw_fw)
+{
+	uint8_t *tbl = aw_fw->data + aw_haptic->ram.ram_shift + 1; /* skip version byte */
+	uint32_t start = 0;
+	uint32_t end = 0;
+	int i = 0;
+
+	memset(aw_haptic->ram.wave_len, 0, sizeof(aw_haptic->ram.wave_len));
+	for (i = 1; i <= aw_haptic->ram.ram_num && i <= AW_RAM_WAVE_MAX; i++, tbl += 4) {
+		if (tbl + 4 > aw_fw->data + aw_fw->len)
+			break;
+		start = tbl[0] << 8 | tbl[1];
+		end = tbl[2] << 8 | tbl[3];
+		if (start < aw_haptic->ram.base_addr || end < start) {
+			aw_err("wave %d: bad address range 0x%04x-0x%04x", i, start, end);
+			continue;
+		}
+		aw_haptic->ram.wave_len[i] = end - start + 1;
+		aw_info("wave %d: 0x%04x-0x%04x, %u samples", i, start, end,
+			aw_haptic->ram.wave_len[i]);
+	}
+}
+
 static int get_ram_num(struct aw_haptic *aw_haptic)
 {
 	uint8_t wave_addr[2] = {0};
@@ -893,6 +916,7 @@ static void input_gain_work_routine(struct work_struct *work)
 static void input_vib_work_routine(struct work_struct *work)
 {
 	struct aw_haptic *aw_haptic = container_of(work, struct aw_haptic, input_vib_work);
+	int i = 0;
 
 	mutex_lock(&aw_haptic->lock);
 	/* Enter standby mode */
@@ -902,9 +926,12 @@ static void input_vib_work_routine(struct work_struct *work)
 		aw_haptic->func->upload_lra(aw_haptic, AW_F0_CALI_LRA);
 		if (aw_haptic->activate_mode == AW_RAM_MODE) {
 			ram_vbat_comp(aw_haptic, false);
-			aw_haptic->func->set_wav_seq(aw_haptic, 0x00, aw_haptic->index);
-			aw_haptic->func->set_wav_seq(aw_haptic, 0x01, 0x00);
-			aw_haptic->func->set_wav_loop(aw_haptic, 0x00, 0x00);
+			for (i = 0; i < aw_haptic->ff_seq_len; i++) {
+				aw_haptic->func->set_wav_seq(aw_haptic, i, aw_haptic->ff_seq[i]);
+				aw_haptic->func->set_wav_loop(aw_haptic, i, 0x00);
+			}
+			if (i < AW_SEQUENCER_SIZE)
+				aw_haptic->func->set_wav_seq(aw_haptic, i, 0x00);
 			ram_play(aw_haptic, AW_RAM_MODE);
 		} else if (aw_haptic->activate_mode == AW_RAM_LOOP_MODE) {
 			ram_vbat_comp(aw_haptic, true);
@@ -920,12 +947,115 @@ static void input_vib_work_routine(struct work_struct *work)
 	mutex_unlock(&aw_haptic->lock);
 }
 
+/*
+ * see InputFFDevice::play
+ * custom_data[0]: android.hardware.vibrator.Effect
+ * custom_data[1],[2]: play length returned to HAL (s, ms)
+ */
+enum aw_ff_effect_id {
+	AW_FF_EFFECT_CLICK = 0,
+	AW_FF_EFFECT_DOUBLE_CLICK = 1,
+	AW_FF_EFFECT_TICK = 2,
+	AW_FF_EFFECT_THUD = 3,
+	AW_FF_EFFECT_POP = 4,
+	AW_FF_EFFECT_HEAVY_CLICK = 5,
+};
+
+struct aw_ff_effect {
+	int16_t id;
+	uint8_t seq[AW_SEQUENCER_SIZE];
+};
+
+static const struct aw_ff_effect aw_ff_effects[] = {
+	{ AW_FF_EFFECT_CLICK,		{ 1 } },
+	{ AW_FF_EFFECT_DOUBLE_CLICK,	{ 1, AW_SEQ_WAIT_MS(100), 1 } },
+	{ AW_FF_EFFECT_TICK,		{ 3 } },
+	{ AW_FF_EFFECT_THUD,		{ 2 } },
+	{ AW_FF_EFFECT_POP,		{ 3 } },
+	{ AW_FF_EFFECT_HEAVY_CLICK,	{ 1 } },
+};
+
+static int ff_magnitude_to_gain(int16_t magnitude)
+{
+	if (magnitude < 0)
+		magnitude = 0;
+
+	return magnitude * 0x80 / 0x7fff;
+}
+
+static const struct {
+	int16_t magnitude;
+	uint8_t gain;
+} aw_ff_strength_curve[] = {
+	{ 0x0000, 0x00 },
+	{ 0x3fff, 0x10 },
+	{ 0x5fff, 0x45 },
+	{ 0x7fff, 0x80 },
+};
+
+static int ff_strength_to_gain(int16_t magnitude)
+{
+	int i = 0;
+	int m0, m1, g0, g1;
+
+	if (magnitude <= 0)
+		return 0;
+	for (i = 1; i < ARRAY_SIZE(aw_ff_strength_curve); i++) {
+		if (magnitude <= aw_ff_strength_curve[i].magnitude)
+			break;
+	}
+	if (i == ARRAY_SIZE(aw_ff_strength_curve))
+		return aw_ff_strength_curve[i - 1].gain;
+	m0 = aw_ff_strength_curve[i - 1].magnitude;
+	m1 = aw_ff_strength_curve[i].magnitude;
+	g0 = aw_ff_strength_curve[i - 1].gain;
+	g1 = aw_ff_strength_curve[i].gain;
+
+	return g0 + (magnitude - m0) * (g1 - g0) / (m1 - m0);
+}
+
+static int ff_effect_to_seq(struct aw_haptic *aw_haptic, int16_t id)
+{
+	const struct aw_ff_effect *eff = NULL;
+	uint32_t play_us = 0;
+	uint8_t slot = 0;
+	int i = 0;
+
+	for (i = 0; i < ARRAY_SIZE(aw_ff_effects); i++) {
+		if (aw_ff_effects[i].id == id) {
+			eff = &aw_ff_effects[i];
+			break;
+		}
+	}
+	if (!eff)
+		return -EINVAL;
+
+	for (i = 0; i < AW_SEQUENCER_SIZE && eff->seq[i]; i++) {
+		slot = eff->seq[i];
+		if (slot & AW_SEQ_WAIT_FLAG) {
+			play_us += (slot & ~AW_SEQ_WAIT_FLAG) * AW_SEQ_WAIT_UNIT_SAMPLES *
+				   1000000U / AW_RAM_SAMPLE_RATE;
+		} else {
+			if (slot > aw_haptic->ram.ram_num || slot > AW_RAM_WAVE_MAX ||
+			    !aw_haptic->ram.wave_len[slot]) {
+				aw_err("effect %d: wave %d not in ram", id, slot);
+				return -EINVAL;
+			}
+			play_us += aw_haptic->ram.wave_len[slot] * 1000000U / AW_RAM_SAMPLE_RATE;
+		}
+		aw_haptic->ff_seq[i] = slot;
+	}
+	aw_haptic->ff_seq_len = i;
+
+	return DIV_ROUND_UP(play_us, 1000);
+}
+
 static int input_upload_effect(struct input_dev *dev, struct ff_effect *effect,
 			       struct ff_effect *old)
 {
 	struct aw_haptic *aw_haptic = input_get_drvdata(dev);
-	short wav_id = 0;
-	int wav_id_max = 0;
+	int16_t data[AW_FF_CUSTOM_DATA_LEN] = { 0 };
+	int play_ms = 0;
 	int ret = 0;
 
 	mutex_lock(&aw_haptic->lock);
@@ -934,39 +1064,46 @@ static int input_upload_effect(struct input_dev *dev, struct ff_effect *effect,
 		aw_haptic->activate_mode = AW_RAM_LOOP_MODE;
 		aw_haptic->duration = effect->replay.length;
 		aw_haptic->index = aw_haptic->ram.ram_num;
-		aw_info("waveform id = %d", aw_haptic->index);
+		aw_haptic->gain = ff_magnitude_to_gain(effect->u.constant.level);
+		aw_info("constant: wave %d, %d ms, gain 0x%02x", aw_haptic->index,
+			aw_haptic->duration, aw_haptic->gain);
 		break;
 	case FF_PERIODIC:
-		ret = copy_from_user(&wav_id, effect->u.periodic.custom_data, sizeof(short));
-		if (ret) {
-			aw_err("copy from user error %d!!", ret);
-			mutex_unlock(&aw_haptic->lock);
-			return -ERANGE;
+		if (effect->u.periodic.waveform != FF_CUSTOM ||
+		    effect->u.periodic.custom_len < AW_FF_CUSTOM_DATA_LEN) {
+			aw_err("unsupported periodic effect");
+			ret = -EINVAL;
+			break;
 		}
-		aw_info("waveform id = %d", wav_id);
-		wav_id_max = aw_haptic->rtp_num + aw_haptic->ram.ram_num - 1;
-		if (wav_id > 0 && wav_id < aw_haptic->ram.ram_num) {
-			aw_haptic->activate_mode = AW_RAM_MODE;
-			aw_haptic->index = wav_id;
-		} else if (wav_id > aw_haptic->ram.ram_num && wav_id <= wav_id_max) {
-			aw_haptic->activate_mode = AW_RTP_MODE;
-			aw_haptic->rtp_file_num = wav_id - aw_haptic->ram.ram_num;
-		} else if (wav_id == 0) {
-			aw_haptic->activate_mode = AW_STANDBY_MODE;
-		} else {
-			aw_haptic->activate_mode = AW_STANDBY_MODE;
-			aw_err("waveform id is error");
-			mutex_unlock(&aw_haptic->lock);
-			return -ERANGE;
+		if (copy_from_user(data, effect->u.periodic.custom_data, sizeof(data))) {
+			ret = -EFAULT;
+			break;
 		}
+		play_ms = ff_effect_to_seq(aw_haptic, data[0]);
+		if (play_ms < 0) {
+			aw_err("unsupported effect id %d", data[0]);
+			ret = play_ms;
+			break;
+		}
+		aw_haptic->activate_mode = AW_RAM_MODE;
+		aw_haptic->gain = ff_strength_to_gain(effect->u.periodic.magnitude);
+		data[1] = play_ms / 1000;
+		data[2] = play_ms % 1000;
+		if (copy_to_user(effect->u.periodic.custom_data, data, sizeof(data))) {
+			ret = -EFAULT;
+			break;
+		}
+		aw_info("effect %d: %d slots, %d ms, gain 0x%02x", data[0],
+			aw_haptic->ff_seq_len, play_ms, aw_haptic->gain);
 		break;
 	default:
 		aw_err("Unsupported effect type: %d", effect->type);
+		ret = -EINVAL;
 		break;
 	}
 	mutex_unlock(&aw_haptic->lock);
 
-	return 0;
+	return ret;
 }
 
 static int input_playback(struct input_dev *dev, int effect_id, int val)
@@ -1690,6 +1827,7 @@ static void ram_load(const struct firmware *cont, void *context)
 		mutex_unlock(&aw_haptic->lock);
 		aw_info("ram firmware update complete!");
 		get_ram_num(aw_haptic);
+		ram_parse_wave_len(aw_haptic, aw_fw);
 	}
 	kfree(aw_fw);
 

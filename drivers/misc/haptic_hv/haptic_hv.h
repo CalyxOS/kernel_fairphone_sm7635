@@ -80,6 +80,14 @@
 #define AW_RAMDATA_RD_BUFFER_SIZE		(1024)
 #define AW_RAMDATA_WR_BUFFER_SIZE		(2048)
 #define AW_EFFECT_NUMBER			(3)
+#define AW_RAM_WAVE_MAX				(16)
+#define AW_RAM_SAMPLE_RATE			(24000)
+#define AW_FF_CUSTOM_DATA_LEN			(3)
+#define AW_SEQ_WAIT_FLAG			(0x80)
+#define AW_SEQ_WAIT_UNIT_SAMPLES		(64)
+#define AW_SEQ_WAIT_MS(ms)			(AW_SEQ_WAIT_FLAG | \
+	(((ms) * (AW_RAM_SAMPLE_RATE / 1000) + AW_SEQ_WAIT_UNIT_SAMPLES / 2) / \
+	 AW_SEQ_WAIT_UNIT_SAMPLES))
 #define AW_GLBRD_STATE_MASK			(15<<0)
 #define AW_STATE_STANDBY			(0x00)
 #define AW_STATE_RTP				(0x08)
@@ -591,6 +599,7 @@ struct aw_haptic_ram {
 	uint8_t version;
 	uint8_t ram_shift;
 	uint8_t baseaddr_shift;
+	uint16_t wave_len[AW_RAM_WAVE_MAX + 1];
 };
 
 struct aw_haptic_ctr {
@@ -696,6 +705,8 @@ struct aw_haptic {
 	uint8_t ram_vbat_comp;
 	uint8_t seq[AW_SEQUENCER_SIZE];
 	uint8_t loop[AW_SEQUENCER_SIZE];
+	uint8_t ff_seq[AW_SEQUENCER_SIZE];
+	uint8_t ff_seq_len;
 	uint8_t name[15];
 	uint8_t trim_lra_boundary;
 
